@@ -57,6 +57,7 @@ pub enum TableMetadataError {
     },
     TableOpen,
     TransactionPoisoned,
+    MetadataLockPoisoned,
 }
 
 impl From<StorageError> for TableMetadataError {
@@ -98,7 +99,8 @@ impl fmt::Display for TableMetadataError {
                 write!(f, "unsupported {field:?} alignment {actual}")
             }
             Self::TableOpen => f.write_str("a mutable table handle prevents inspection"),
-            Self::TransactionPoisoned => f.write_str("transaction metadata lock is poisoned"),
+            Self::TransactionPoisoned => f.write_str("write transaction is poisoned"),
+            Self::MetadataLockPoisoned => f.write_str("transaction metadata lock is poisoned"),
         }
     }
 }
@@ -520,6 +522,126 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn width_and_alignment_refusals_preserve_exact_fields_without_owned_types() {
+        let encoded = definition();
+        let key_width = 1 + size_of::<u64>() + 1 + BtreeHeader::serialized_size() + 1;
+        let value_width = key_width + size_of::<u32>() + 1;
+        let key_alignment = value_width + size_of::<u32>();
+        let value_alignment = key_alignment + size_of::<u32>();
+        for (field, offset, width) in [
+            (MetadataField::KeyType, key_width, true),
+            (MetadataField::ValueType, value_width, true),
+            (MetadataField::KeyType, key_alignment, false),
+            (MetadataField::ValueType, value_alignment, false),
+        ] {
+            let mut invalid = encoded.clone();
+            invalid[offset..offset + size_of::<u32>()]
+                .copy_from_slice(&if width { 7u32 } else { 2u32 }.to_le_bytes());
+            crate::types::OWNED_TYPE_DECODES.with(|count| count.set(0));
+            let error = RawTableMetadata {
+                name: b"table",
+                definition: &invalid,
+                staged: None,
+            }
+            .validate()
+            .unwrap()
+            .check_normal::<u64, u64>()
+            .unwrap_err();
+            match (field, width, error) {
+                (
+                    MetadataField::KeyType,
+                    true,
+                    TableMetadataError::KeyWidthMismatch {
+                        actual: Some(7),
+                        expected: Some(8),
+                    },
+                )
+                | (
+                    MetadataField::ValueType,
+                    true,
+                    TableMetadataError::ValueWidthMismatch {
+                        actual: Some(7),
+                        expected: Some(8),
+                    },
+                )
+                | (
+                    MetadataField::KeyType,
+                    false,
+                    TableMetadataError::AlignmentMismatch {
+                        field: MetadataField::KeyType,
+                        actual: 2,
+                    },
+                )
+                | (
+                    MetadataField::ValueType,
+                    false,
+                    TableMetadataError::AlignmentMismatch {
+                        field: MetadataField::ValueType,
+                        actual: 2,
+                    },
+                ) => {}
+                unexpected => panic!("wrong metadata refusal: {unexpected:?}"),
+            }
+            crate::types::OWNED_TYPE_DECODES.with(|count| assert_eq!(count.get(), 0));
+        }
+    }
+
+    #[test]
+    fn empty_and_invalid_type_classifications_preserve_exact_ranges_without_owned_types() {
+        let encoded = definition();
+        let key_length_offset = 1
+            + size_of::<u64>()
+            + 1
+            + BtreeHeader::serialized_size()
+            + 2 * (1 + size_of::<u32>())
+            + 2 * size_of::<u32>();
+        let key_offset = key_length_offset + size_of::<u32>();
+        let key_length =
+            u32::from_le_bytes(encoded[key_length_offset..key_offset].try_into().unwrap()) as usize;
+        let value_offset = key_offset + key_length;
+        for field in [MetadataField::KeyType, MetadataField::ValueType] {
+            for classification in [None, Some(0), Some(u8::MAX)] {
+                let mut invalid = encoded.clone();
+                let offset = if field == MetadataField::KeyType {
+                    key_offset
+                } else {
+                    value_offset
+                };
+                if let Some(value) = classification {
+                    invalid[offset] = value;
+                } else if field == MetadataField::KeyType {
+                    drop(invalid.drain(key_offset..value_offset));
+                    invalid[key_length_offset..key_offset].copy_from_slice(&0u32.to_le_bytes());
+                } else {
+                    invalid.truncate(value_offset);
+                }
+                crate::types::OWNED_TYPE_DECODES.with(|count| count.set(0));
+                let error = RawTableMetadata {
+                    name: b"table",
+                    definition: &invalid,
+                    staged: None,
+                }
+                .validate()
+                .unwrap_err();
+                if let Some(value) = classification {
+                    assert!(matches!(
+                        error,
+                        TableMetadataError::InvalidTag { field: actual_field, offset: actual_offset, value: actual_value }
+                            if actual_field == field && actual_offset == offset && actual_value == value
+                    ));
+                } else {
+                    assert!(matches!(
+                        error,
+                        TableMetadataError::Truncated { offset: actual_offset, requested: 1, available: 0 }
+                            if actual_offset == offset
+                    ));
+                }
+                crate::types::OWNED_TYPE_DECODES.with(|count| assert_eq!(count.get(), 0));
+            }
+        }
     }
 
     #[derive(Debug)]
