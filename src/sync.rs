@@ -100,6 +100,10 @@ mod spin {
             }
         }
 
+        pub(crate) fn get_mut(&mut self) -> LockResult<&mut T> {
+            Ok(self.data.get_mut())
+        }
+
         pub(crate) fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
             if self.locked.swap(true, Ordering::Acquire) {
                 Err(WouldBlock)
