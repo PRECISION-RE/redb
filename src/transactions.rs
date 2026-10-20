@@ -938,18 +938,25 @@ pub struct WriteTransaction {
 }
 
 impl WriteTransaction {
+    fn inspection_tables(&mut self) -> Result<&mut TableNamespace, crate::TableMetadataError> {
+        if self.is_poisoned() {
+            return Err(crate::TableMetadataError::TransactionPoisoned);
+        }
+        self.tables
+            .get_mut()
+            .map_err(|_| crate::TableMetadataError::MetadataLockPoisoned)
+    }
+
     /// Visit actual writer metadata without creating, dirtying or staging tables.
     ///
     /// Closed-handle roots are overlaid; outstanding mutable handles are refused.
+    /// Poisoned transactions are refused before metadata access.
     /// The exclusive borrow excludes mutation, commit and savepoint restoration during visitation.
     pub fn visit_table_metadata(
         &mut self,
         visitor: &mut dyn for<'a> FnMut(crate::RawTableMetadata<'a>) -> core::ops::ControlFlow<()>,
     ) -> Result<core::ops::ControlFlow<()>, crate::TableMetadataError> {
-        let tables = self
-            .tables
-            .get_mut()
-            .map_err(|_| crate::TableMetadataError::TransactionPoisoned)?;
+        let tables = self.inspection_tables()?;
         if !tables.open_tables.is_empty() {
             return Err(crate::TableMetadataError::TableOpen);
         }
@@ -959,6 +966,7 @@ impl WriteTransaction {
     /// Inspect an existing table in the actual writer without dirtying or staging it.
     ///
     /// Missing tables stay missing; closed-handle changes are visible.
+    /// Poisoned transactions are refused before metadata access.
     /// Guards and cursors borrow the scoped table and cannot survive the callback.
     ///
     /// ```compile_fail
@@ -1014,10 +1022,7 @@ impl WriteTransaction {
         definition: TableDefinition<K, V>,
         visitor: impl for<'a> FnOnce(crate::ScopedTable<'a, K, V>) -> R,
     ) -> Result<Option<R>, crate::TableMetadataError> {
-        let tables = self
-            .tables
-            .get_mut()
-            .map_err(|_| crate::TableMetadataError::TransactionPoisoned)?;
+        let tables = self.inspection_tables()?;
         if tables.open_tables.contains_key(definition.name()) {
             return Err(crate::TableMetadataError::TableOpen);
         }
@@ -3337,8 +3342,8 @@ mod test {
 mod inspection_tests {
     use super::{MultimapTableDefinition, TableDefinition, TableError, TypeName, WriteTransaction};
     use crate::{
-        Database, Key, ReadableDatabase, ReadableTableMetadata, TableKind, TableMetadataError,
-        Value,
+        Database, Key, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableKind,
+        TableMetadataError, Value,
     };
     use core::ops::ControlFlow;
     use core::sync::atomic::Ordering;
@@ -3348,6 +3353,65 @@ mod inspection_tests {
 
     fn pending(txn: &WriteTransaction) -> usize {
         txn.tables.lock().unwrap().table_tree.pending_update_count()
+    }
+
+    fn inspection_state(txn: &WriteTransaction) -> (bool, usize) {
+        (txn.dirty.load(Ordering::Acquire), pending(txn))
+    }
+
+    fn assert_existing_len_without_staging(
+        txn: &mut WriteTransaction,
+        table: TableDefinition<u64, u64>,
+        expected: Option<u64>,
+    ) {
+        let before = inspection_state(txn);
+        assert_eq!(
+            txn.with_existing_table(table, |table| {
+                assert!(
+                    expected.is_some(),
+                    "missing table invoked inspection callback"
+                );
+                table.len().unwrap()
+            })
+            .unwrap(),
+            expected
+        );
+        assert_eq!(inspection_state(txn), before);
+    }
+
+    fn assert_metadata_names_without_staging(txn: &mut WriteTransaction, expected: &[&str]) {
+        let before = inspection_state(txn);
+        let mut names = Vec::new();
+        assert_eq!(
+            txn.visit_table_metadata(&mut |raw| {
+                names.push(raw.validate().unwrap().name().to_owned());
+                ControlFlow::Continue(())
+            })
+            .unwrap(),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(names, expected);
+        assert_eq!(inspection_state(txn), before);
+    }
+
+    fn assert_rows(table: &impl crate::ReadableTable<u64, u64>, expected: &[(u64, u64)]) {
+        let rows = table
+            .range(0u64..=u64::MAX)
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value(), value.value())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows, expected);
+        let mut cursor = table
+            .lower_bound(core::ops::Bound::Unbounded::<u64>)
+            .unwrap();
+        for expected in expected {
+            let (key, value) = cursor.next().unwrap().unwrap();
+            assert_eq!((key.value(), value.value()), *expected);
+        }
+        assert!(cursor.next().unwrap().is_none());
     }
 
     #[test]
@@ -3360,36 +3424,36 @@ mod inspection_tests {
         txn.commit().unwrap();
         let old = db.begin_read().unwrap();
         let mut txn = db.begin_write().unwrap();
-        assert_eq!(pending(&txn), 0);
-        assert!(!txn.dirty.load(Ordering::Acquire));
-        assert_eq!(
-            txn.with_existing_table(MISSING, |_| panic!("missing callback"))
-                .unwrap(),
-            None::<()>
-        );
+        assert_eq!(inspection_state(&txn), (false, 0));
+        assert_existing_len_without_staging(&mut txn, MISSING, None);
         for _ in 0..20 {
+            let before = inspection_state(&txn);
             assert_eq!(
                 txn.with_existing_table(ROWS, |table| {
-                    use crate::ReadableTable;
                     assert_eq!(table.get(1).unwrap().unwrap().value(), 10);
+                    assert!(table.get(2).unwrap().is_none());
+                    assert_rows(&table, &[(1, 10)]);
                     table.len().unwrap()
                 })
                 .unwrap(),
                 Some(1)
             );
+            assert_eq!(inspection_state(&txn), before);
         }
-        assert_eq!(pending(&txn), 0);
-        assert!(!txn.dirty.load(Ordering::Acquire));
-        {
-            let mut table = txn.open_table(ROWS).unwrap();
-            table.insert(2, 20).unwrap();
-        }
-        assert_eq!(pending(&txn), 1);
+        assert_eq!(inspection_state(&txn), (false, 0));
+        txn.open_table(ROWS).unwrap().insert(2, 20).unwrap();
+        let before = inspection_state(&txn);
+        assert_eq!(before, (true, 1));
         assert_eq!(
-            txn.with_existing_table(ROWS, |table| table.len().unwrap())
-                .unwrap(),
+            txn.with_existing_table(ROWS, |table| {
+                assert_eq!(table.get(2).unwrap().unwrap().value(), 20);
+                assert_rows(&table, &[(1, 10), (2, 20)]);
+                table.len().unwrap()
+            })
+            .unwrap(),
             Some(2)
         );
+        assert_eq!(inspection_state(&txn), before);
         let mut observed = None;
         assert_eq!(
             txn.visit_table_metadata(&mut |raw| {
@@ -3403,21 +3467,28 @@ mod inspection_tests {
             ControlFlow::Continue(())
         );
         assert_eq!(observed, Some(2));
-        assert_eq!(pending(&txn), 1);
-        assert_eq!(old.open_table(ROWS).unwrap().len().unwrap(), 1);
+        assert_eq!(inspection_state(&txn), before);
+        {
+            let table = old.open_table(ROWS).unwrap();
+            assert_eq!(table.len().unwrap(), 1);
+            assert_eq!(table.get(1).unwrap().unwrap().value(), 10);
+            assert!(table.get(2).unwrap().is_none());
+            assert_rows(&table, &[(1, 10)]);
+        }
         txn.commit().unwrap();
-        assert_eq!(old.open_table(ROWS).unwrap().len().unwrap(), 1);
-        assert_eq!(
-            db.begin_read()
-                .unwrap()
-                .open_table(ROWS)
-                .unwrap()
-                .len()
-                .unwrap(),
-            2
-        );
+        let old_table = old.open_table(ROWS).unwrap();
+        assert_eq!(old_table.len().unwrap(), 1);
+        assert_eq!(old_table.get(1).unwrap().unwrap().value(), 10);
+        assert!(old_table.get(2).unwrap().is_none());
+        assert_rows(&old_table, &[(1, 10)]);
+        let new = db.begin_read().unwrap();
+        let new_table = new.open_table(ROWS).unwrap();
+        assert_eq!(new_table.len().unwrap(), 2);
+        assert_eq!(new_table.get(1).unwrap().unwrap().value(), 10);
+        assert_eq!(new_table.get(2).unwrap().unwrap().value(), 20);
+        assert_rows(&new_table, &[(1, 10), (2, 20)]);
         assert!(matches!(
-            db.begin_read().unwrap().open_table(MISSING),
+            new.open_table(MISSING),
             Err(TableError::TableDoesNotExist(_))
         ));
     }
@@ -3428,33 +3499,22 @@ mod inspection_tests {
             .create_with_backend(crate::backends::InMemoryBackend::new())
             .unwrap();
         let mut txn = db.begin_write().unwrap();
-        assert_eq!(txn.with_existing_table(ROWS, |_| ()).unwrap(), None);
+        assert_eq!(inspection_state(&txn), (false, 0));
+        assert_existing_len_without_staging(&mut txn, ROWS, None);
+        assert_metadata_names_without_staging(&mut txn, &[]);
         drop(txn.open_table(ROWS).unwrap());
-        assert_eq!(
-            txn.with_existing_table(ROWS, |table| table.len().unwrap())
-                .unwrap(),
-            Some(0)
-        );
-        assert_eq!(pending(&txn), 1);
+        assert_eq!(inspection_state(&txn), (true, 1));
+        assert_existing_len_without_staging(&mut txn, ROWS, Some(0));
+        assert_metadata_names_without_staging(&mut txn, &["rows"]);
         txn.rename_table(ROWS, MISSING).unwrap();
-        assert_eq!(txn.with_existing_table(ROWS, |_| ()).unwrap(), None);
-        assert_eq!(
-            txn.with_existing_table(MISSING, |table| table.len().unwrap())
-                .unwrap(),
-            Some(0)
-        );
+        assert_eq!(inspection_state(&txn), (true, 1));
+        assert_existing_len_without_staging(&mut txn, ROWS, None);
+        assert_existing_len_without_staging(&mut txn, MISSING, Some(0));
+        assert_metadata_names_without_staging(&mut txn, &["missing"]);
         txn.delete_table(MISSING).unwrap();
-        assert_eq!(txn.with_existing_table(MISSING, |_| ()).unwrap(), None);
-        let mut visits = 0;
-        assert_eq!(
-            txn.visit_table_metadata(&mut |_| {
-                visits += 1;
-                ControlFlow::Continue(())
-            })
-            .unwrap(),
-            ControlFlow::Continue(())
-        );
-        assert_eq!(visits, 0);
+        assert_eq!(inspection_state(&txn), (true, 0));
+        assert_existing_len_without_staging(&mut txn, MISSING, None);
+        assert_metadata_names_without_staging(&mut txn, &[]);
         drop(txn);
         assert_eq!(
             db.begin_read()
@@ -3463,6 +3523,76 @@ mod inspection_tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn inspection_refuses_a_transaction_poisoned_by_a_caught_retain_panic() {
+        let db = Database::builder()
+            .create_with_backend(crate::backends::InMemoryBackend::new())
+            .unwrap();
+        let mut txn = db.begin_write().unwrap();
+        txn.open_table(ROWS).unwrap().insert(1, 10).unwrap();
+        assert_eq!(pending(&txn), 1);
+        let mut table = txn.open_table(ROWS).unwrap();
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            table
+                .retain(|_, _| panic!("retain predicate unwind"))
+                .unwrap();
+        }));
+        assert!(unwind.is_err());
+        drop(table);
+        assert!(txn.is_poisoned());
+        assert_eq!(pending(&txn), 0);
+        let mut row_visits = 0;
+        let rows = txn.with_existing_table(ROWS, |table| {
+            row_visits += 1;
+            table.len().unwrap()
+        });
+        let mut visited = 0;
+        let metadata = txn.visit_table_metadata(&mut |_| {
+            visited += 1;
+            ControlFlow::Continue(())
+        });
+        assert!(
+            matches!(rows, Err(TableMetadataError::TransactionPoisoned))
+                && matches!(metadata, Err(TableMetadataError::TransactionPoisoned)),
+            "poisoned inspection: rows={rows:?}, metadata={metadata:?}, visited={visited}"
+        );
+        assert_eq!(visited, 0);
+        assert_eq!(row_visits, 0);
+        assert!(matches!(
+            txn.commit(),
+            Err(crate::CommitError::TransactionPoisoned)
+        ));
+    }
+
+    #[test]
+    fn metadata_lock_poison_is_distinct_from_failed_transaction_poison() {
+        let db = Database::builder()
+            .create_with_backend(crate::backends::InMemoryBackend::new())
+            .unwrap();
+        let mut txn = db.begin_write().unwrap();
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _tables = txn.tables.lock().unwrap();
+            panic!("metadata lock unwind");
+        }));
+        assert!(unwind.is_err());
+        assert!(!txn.is_poisoned());
+        let rows = txn.with_existing_table(ROWS, |_| ()).unwrap_err();
+        let metadata = txn
+            .visit_table_metadata(&mut |_| panic!("poisoned callback"))
+            .unwrap_err();
+        assert!(matches!(rows, TableMetadataError::MetadataLockPoisoned));
+        assert!(matches!(metadata, TableMetadataError::MetadataLockPoisoned));
+        assert_eq!(rows.to_string(), "transaction metadata lock is poisoned");
+        assert_eq!(
+            TableMetadataError::TransactionPoisoned.to_string(),
+            "write transaction is poisoned"
+        );
+        txn.tables.clear_poison();
+        assert_existing_len_without_staging(&mut txn, ROWS, None);
+        assert_metadata_names_without_staging(&mut txn, &[]);
+        txn.abort().unwrap();
     }
 
     #[test]
@@ -3482,6 +3612,14 @@ mod inspection_tests {
                 .unwrap(),
             Some(0)
         );
+        let metadata_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            txn.visit_table_metadata(&mut |_| panic!("metadata inspection unwind"))
+                .unwrap();
+        }));
+        assert!(metadata_unwind.is_err());
+        assert!(!txn.is_poisoned());
+        assert_existing_len_without_staging(&mut txn, ROWS, Some(0));
+        assert_metadata_names_without_staging(&mut txn, &["rows"]);
         let table = txn.open_table(ROWS).unwrap();
         core::mem::forget(table);
         assert!(matches!(
@@ -3583,27 +3721,38 @@ mod inspection_tests {
         txn.open_table(ROWS).unwrap().insert(1, 10).unwrap();
         txn.commit().unwrap();
         let mut txn = db.begin_write().unwrap();
-        assert_eq!(
-            txn.with_existing_table(ROWS, |table| table.len().unwrap())
-                .unwrap(),
-            Some(1)
-        );
+        assert_existing_len_without_staging(&mut txn, ROWS, Some(1));
         let savepoint = txn.ephemeral_savepoint().unwrap();
         txn.open_table(ROWS).unwrap().insert(2, 20).unwrap();
+        let before = inspection_state(&txn);
+        assert_eq!(before, (true, 1));
         assert_eq!(
-            txn.with_existing_table(ROWS, |table| table.len().unwrap())
-                .unwrap(),
+            txn.with_existing_table(ROWS, |table| {
+                assert_eq!(table.get(2).unwrap().unwrap().value(), 20);
+                assert_rows(&table, &[(1, 10), (2, 20)]);
+                table.len().unwrap()
+            })
+            .unwrap(),
             Some(2)
         );
+        assert_eq!(inspection_state(&txn), before);
         txn.restore_savepoint(&savepoint).unwrap();
+        let before = inspection_state(&txn);
+        assert_eq!(before.1, 0);
         assert_eq!(
-            txn.with_existing_table(ROWS, |table| table.len().unwrap())
-                .unwrap(),
+            txn.with_existing_table(ROWS, |table| {
+                assert!(table.get(2).unwrap().is_none());
+                assert_eq!(table.get(1).unwrap().unwrap().value(), 10);
+                assert_rows(&table, &[(1, 10)]);
+                table.len().unwrap()
+            })
+            .unwrap(),
             Some(1)
         );
-        assert_eq!(pending(&txn), 0);
+        assert_eq!(inspection_state(&txn), before);
         txn.abort().unwrap();
     }
+
     #[derive(Debug)]
     struct HugeType;
 
