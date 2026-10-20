@@ -90,8 +90,11 @@ pub use multimap_table::{
 };
 pub use table::{
     Cursor, CursorMut, Entry, ExtractIf, OccupiedEntry, OwnedAccessGuard, OwnedRange, Range,
-    ReadOnlyTable, ReadOnlyUntypedTable, ReadableTable, ReadableTableMetadata, Table, TableStats,
-    VacantEntry,
+    ReadOnlyTable, ReadOnlyUntypedTable, ReadableTable, ReadableTableMetadata, ScopedTable, Table,
+    TableStats, VacantEntry,
+};
+pub use table_metadata::{
+    MetadataField, RawTableMetadata, TableKind, TableMetadata, TableMetadataError,
 };
 pub use transactions::{DatabaseStats, Durability, ReadTransaction, WriteTransaction};
 pub use tree_store::{AccessGuard, AccessGuardMut, AccessGuardMutInPlace, Savepoint};
@@ -109,6 +112,7 @@ mod multimap_table;
 mod sealed;
 mod sync;
 mod table;
+mod table_metadata;
 mod transaction_tracker;
 mod transactions;
 mod tree_store;

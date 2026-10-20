@@ -680,6 +680,107 @@ impl ReadOnlyUntypedTable {
     }
 }
 
+/// A callback-scoped read view; guards and cursors borrow this view.
+pub struct ScopedTable<'a, K: Key + 'static, V: Value + 'static> {
+    tree: Btree<K, V>,
+    transaction_guard: Arc<TransactionGuard>,
+    _scope: ScopedBorrow<'a>,
+}
+
+impl<K: Key + 'static, V: Value + 'static> ScopedTable<'_, K, V> {
+    pub(crate) fn new(
+        root: Option<BtreeHeader>,
+        hint: PageHint,
+        guard: Arc<TransactionGuard>,
+        mem: PageResolver,
+    ) -> Result<Self> {
+        Ok(Self {
+            tree: Btree::new(root, hint, guard.clone(), mem)?,
+            transaction_guard: guard,
+            _scope: ScopedBorrow::default(),
+        })
+    }
+
+    fn range_in_bounds(
+        &self,
+        lower: Bound<Vec<u8>>,
+        upper: Bound<Vec<u8>>,
+    ) -> Result<Range<'_, K, V>> {
+        self.tree
+            .range_bounds(lower, upper)
+            .map(|inner| Range::new(inner, self.transaction_guard.clone()))
+    }
+}
+
+impl<K: Key + 'static, V: Value + 'static> ReadableTableMetadata for ScopedTable<'_, K, V> {
+    fn stats(&self) -> Result<TableStats> {
+        let stats = self.tree.stats()?;
+        Ok(TableStats {
+            tree_height: stats.tree_height,
+            leaf_pages: stats.leaf_pages,
+            branch_pages: stats.branch_pages,
+            stored_leaf_bytes: stats.stored_leaf_bytes,
+            metadata_bytes: stats.metadata_bytes,
+            fragmented_bytes: stats.fragmented_bytes,
+        })
+    }
+
+    fn len(&self) -> Result<u64> {
+        self.tree.len()
+    }
+}
+
+impl<K: Key + 'static, V: Value + 'static> ReadableTable<K, V> for ScopedTable<'_, K, V> {
+    fn get<'a>(&self, key: impl Borrow<K::SelfType<'a>>) -> Result<Option<AccessGuard<'_, V>>> {
+        self.tree.get(key.borrow())
+    }
+
+    #[cfg(feature = "experimental-api-5")]
+    fn range(&self, range: impl KeyRange<K>) -> Result<Range<'_, K, V>> {
+        let (lower, upper) = range.key_bounds();
+        self.range_in_bounds(lower, upper)
+    }
+
+    #[cfg(not(feature = "experimental-api-5"))]
+    fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> Result<Range<'_, K, V>>
+    where
+        KR: Borrow<K::SelfType<'a>> + 'a,
+    {
+        let (lower, upper) = encode_bounds::<K, KR, _>(&range);
+        self.range_in_bounds(lower, upper)
+    }
+
+    fn first(&self) -> Result<Option<(AccessGuard<'_, K>, AccessGuard<'_, V>)>> {
+        self.tree.first()
+    }
+
+    fn last(&self) -> Result<Option<(AccessGuard<'_, K>, AccessGuard<'_, V>)>> {
+        self.tree.last()
+    }
+
+    fn lower_bound<'a>(
+        &self,
+        bound: Bound<impl Borrow<K::SelfType<'a>>>,
+    ) -> Result<Cursor<'_, K, V>> {
+        let bound = bound_to_bytes::<K, _>(&bound);
+        let mut inner = self.tree.cursor();
+        inner.seek_lower_bound(bound.as_ref().map(|bytes| bytes.as_slice()))?;
+        Ok(Cursor::new(inner, self.transaction_guard.clone()))
+    }
+
+    fn upper_bound<'a>(
+        &self,
+        bound: Bound<impl Borrow<K::SelfType<'a>>>,
+    ) -> Result<Cursor<'_, K, V>> {
+        let bound = bound_to_bytes::<K, _>(&bound);
+        let mut inner = self.tree.cursor();
+        inner.seek_upper_bound(bound.as_ref().map(|bytes| bytes.as_slice()))?;
+        Ok(Cursor::new(inner, self.transaction_guard.clone()))
+    }
+}
+
+impl<K: Key, V: Value> Sealed for ScopedTable<'_, K, V> {}
+
 /// A read-only table
 pub struct ReadOnlyTable<K: Key + 'static, V: Value + 'static> {
     name: String,

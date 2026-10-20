@@ -938,6 +938,94 @@ pub struct WriteTransaction {
 }
 
 impl WriteTransaction {
+    /// Visit actual writer metadata without creating, dirtying or staging tables.
+    ///
+    /// Closed-handle roots are overlaid; outstanding mutable handles are refused.
+    /// The exclusive borrow excludes mutation, commit and savepoint restoration during visitation.
+    pub fn visit_table_metadata(
+        &mut self,
+        visitor: &mut dyn for<'a> FnMut(crate::RawTableMetadata<'a>) -> core::ops::ControlFlow<()>,
+    ) -> Result<core::ops::ControlFlow<()>, crate::TableMetadataError> {
+        let tables = self
+            .tables
+            .get_mut()
+            .map_err(|_| crate::TableMetadataError::TransactionPoisoned)?;
+        if !tables.open_tables.is_empty() {
+            return Err(crate::TableMetadataError::TableOpen);
+        }
+        tables.table_tree.visit_metadata(visitor)
+    }
+
+    /// Inspect an existing table in the actual writer without dirtying or staging it.
+    ///
+    /// Missing tables stay missing; closed-handle changes are visible.
+    /// Guards and cursors borrow the scoped table and cannot survive the callback.
+    ///
+    /// ```compile_fail
+    /// use redb::{TableDefinition, WriteTransaction};
+    /// const TABLE: TableDefinition<u64, u64> = TableDefinition::new("rows");
+    /// fn conflict(txn: &mut WriteTransaction) {
+    ///     txn.with_existing_table(TABLE, |_| txn.open_table(TABLE)).unwrap();
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use redb::{ReadableTable, TableDefinition, WriteTransaction};
+    /// const TABLE: TableDefinition<u64, u64> = TableDefinition::new("rows");
+    /// fn escape(txn: &mut WriteTransaction) {
+    ///     let _guard = txn.with_existing_table(TABLE, |table| table.get(0).unwrap()).unwrap();
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use redb::{TableDefinition, WriteTransaction};
+    /// const TABLE: TableDefinition<u64, u64> = TableDefinition::new("rows");
+    /// fn live_handle(txn: &mut WriteTransaction) {
+    ///     let table = txn.open_table(TABLE).unwrap();
+    ///     txn.with_existing_table(TABLE, |_| ()).unwrap();
+    ///     drop(table);
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use redb::{ReadableTable, TableDefinition, WriteTransaction};
+    /// use core::ops::Bound;
+    /// const TABLE: TableDefinition<u64, u64> = TableDefinition::new("rows");
+    /// fn cursor(txn: &mut WriteTransaction) {
+    ///     let _escaped = txn.with_existing_table(TABLE, |table| {
+    ///         table.lower_bound(Bound::Unbounded::<u64>).unwrap()
+    ///     }).unwrap();
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use redb::WriteTransaction;
+    /// use core::ops::ControlFlow;
+    /// fn metadata(txn: &mut WriteTransaction) {
+    ///     let mut escaped = None;
+    ///     txn.visit_table_metadata(&mut |raw| {
+    ///         escaped = Some(raw.name_bytes());
+    ///         ControlFlow::Continue(())
+    ///     }).unwrap();
+    /// }
+    /// ```
+    pub fn with_existing_table<K: Key + 'static, V: Value + 'static, R>(
+        &mut self,
+        definition: TableDefinition<K, V>,
+        visitor: impl for<'a> FnOnce(crate::ScopedTable<'a, K, V>) -> R,
+    ) -> Result<Option<R>, crate::TableMetadataError> {
+        let tables = self
+            .tables
+            .get_mut()
+            .map_err(|_| crate::TableMetadataError::TransactionPoisoned)?;
+        if tables.open_tables.contains_key(definition.name()) {
+            return Err(crate::TableMetadataError::TableOpen);
+        }
+        tables
+            .table_tree
+            .with_existing_table(definition.name(), visitor)
+    }
+
     pub(crate) fn new(
         guard: TransactionGuard,
         transaction_tracker: Arc<TransactionTracker>,
@@ -2666,6 +2754,28 @@ pub struct ReadTransaction {
 }
 
 impl ReadTransaction {
+    /// Visit raw metadata in name order, including normal and multimap tables.
+    ///
+    /// A break stops before reading the next entry; callback borrows cannot escape.
+    pub fn visit_table_metadata(
+        &self,
+        visitor: &mut dyn for<'a> FnMut(crate::RawTableMetadata<'a>) -> core::ops::ControlFlow<()>,
+    ) -> Result<core::ops::ControlFlow<()>, crate::TableMetadataError> {
+        self.tree.visit_metadata(None, visitor)
+    }
+
+    /// Inspect an existing normal table without creating it or copying stored type names.
+    ///
+    /// A missing table returns None; wrong kinds and types return distinct errors.
+    pub fn with_existing_table<K: Key + 'static, V: Value + 'static, R>(
+        &self,
+        definition: TableDefinition<K, V>,
+        visitor: impl for<'a> FnOnce(crate::ScopedTable<'a, K, V>) -> R,
+    ) -> Result<Option<R>, crate::TableMetadataError> {
+        self.tree
+            .with_existing_table(definition.name(), None, visitor)
+    }
+
     pub(crate) fn new(
         mem: Arc<TransactionalMemory>,
         guard: TransactionGuard,
@@ -3220,5 +3330,359 @@ mod test {
 
         let write_txn = db.begin_write().unwrap();
         assert!(write_txn.transaction_id > remove_txn_id.next());
+    }
+}
+
+#[cfg(test)]
+mod inspection_tests {
+    use super::{MultimapTableDefinition, TableDefinition, TableError, TypeName, WriteTransaction};
+    use crate::{
+        Database, Key, ReadableDatabase, ReadableTableMetadata, TableKind, TableMetadataError,
+        Value,
+    };
+    use core::ops::ControlFlow;
+    use core::sync::atomic::Ordering;
+
+    const ROWS: TableDefinition<u64, u64> = TableDefinition::new("rows");
+    const MISSING: TableDefinition<u64, u64> = TableDefinition::new("missing");
+
+    fn pending(txn: &WriteTransaction) -> usize {
+        txn.tables.lock().unwrap().table_tree.pending_update_count()
+    }
+
+    #[test]
+    fn inspection_preserves_dirty_state_and_exact_pending_roots() {
+        let db = Database::builder()
+            .create_with_backend(crate::backends::InMemoryBackend::new())
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(ROWS).unwrap().insert(1, 10).unwrap();
+        txn.commit().unwrap();
+        let old = db.begin_read().unwrap();
+        let mut txn = db.begin_write().unwrap();
+        assert_eq!(pending(&txn), 0);
+        assert!(!txn.dirty.load(Ordering::Acquire));
+        assert_eq!(
+            txn.with_existing_table(MISSING, |_| panic!("missing callback"))
+                .unwrap(),
+            None::<()>
+        );
+        for _ in 0..20 {
+            assert_eq!(
+                txn.with_existing_table(ROWS, |table| {
+                    use crate::ReadableTable;
+                    assert_eq!(table.get(1).unwrap().unwrap().value(), 10);
+                    table.len().unwrap()
+                })
+                .unwrap(),
+                Some(1)
+            );
+        }
+        assert_eq!(pending(&txn), 0);
+        assert!(!txn.dirty.load(Ordering::Acquire));
+        {
+            let mut table = txn.open_table(ROWS).unwrap();
+            table.insert(2, 20).unwrap();
+        }
+        assert_eq!(pending(&txn), 1);
+        assert_eq!(
+            txn.with_existing_table(ROWS, |table| table.len().unwrap())
+                .unwrap(),
+            Some(2)
+        );
+        let mut observed = None;
+        assert_eq!(
+            txn.visit_table_metadata(&mut |raw| {
+                let metadata = raw.validate().unwrap();
+                if metadata.name() == "rows" {
+                    observed = Some(metadata.len());
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap(),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(observed, Some(2));
+        assert_eq!(pending(&txn), 1);
+        assert_eq!(old.open_table(ROWS).unwrap().len().unwrap(), 1);
+        txn.commit().unwrap();
+        assert_eq!(old.open_table(ROWS).unwrap().len().unwrap(), 1);
+        assert_eq!(
+            db.begin_read()
+                .unwrap()
+                .open_table(ROWS)
+                .unwrap()
+                .len()
+                .unwrap(),
+            2
+        );
+        assert!(matches!(
+            db.begin_read().unwrap().open_table(MISSING),
+            Err(TableError::TableDoesNotExist(_))
+        ));
+    }
+
+    #[test]
+    fn staged_create_delete_rename_and_abort_are_visible_without_extra_staging() {
+        let db = Database::builder()
+            .create_with_backend(crate::backends::InMemoryBackend::new())
+            .unwrap();
+        let mut txn = db.begin_write().unwrap();
+        assert_eq!(txn.with_existing_table(ROWS, |_| ()).unwrap(), None);
+        drop(txn.open_table(ROWS).unwrap());
+        assert_eq!(
+            txn.with_existing_table(ROWS, |table| table.len().unwrap())
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(pending(&txn), 1);
+        txn.rename_table(ROWS, MISSING).unwrap();
+        assert_eq!(txn.with_existing_table(ROWS, |_| ()).unwrap(), None);
+        assert_eq!(
+            txn.with_existing_table(MISSING, |table| table.len().unwrap())
+                .unwrap(),
+            Some(0)
+        );
+        txn.delete_table(MISSING).unwrap();
+        assert_eq!(txn.with_existing_table(MISSING, |_| ()).unwrap(), None);
+        let mut visits = 0;
+        assert_eq!(
+            txn.visit_table_metadata(&mut |_| {
+                visits += 1;
+                ControlFlow::Continue(())
+            })
+            .unwrap(),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(visits, 0);
+        drop(txn);
+        assert_eq!(
+            db.begin_read()
+                .unwrap()
+                .with_existing_table(ROWS, |_| ())
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn forgotten_mutable_handles_are_refused_and_callback_unwind_does_not_poison() {
+        let db = Database::builder()
+            .create_with_backend(crate::backends::InMemoryBackend::new())
+            .unwrap();
+        let mut txn = db.begin_write().unwrap();
+        drop(txn.open_table(ROWS).unwrap());
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            txn.with_existing_table(ROWS, |_| panic!("inspection unwind"))
+                .unwrap()
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(
+            txn.with_existing_table(ROWS, |table| table.len().unwrap())
+                .unwrap(),
+            Some(0)
+        );
+        let table = txn.open_table(ROWS).unwrap();
+        core::mem::forget(table);
+        assert!(matches!(
+            txn.with_existing_table(ROWS, |_| ()),
+            Err(TableMetadataError::TableOpen)
+        ));
+        assert!(matches!(
+            txn.visit_table_metadata(&mut |_| ControlFlow::Continue(())),
+            Err(TableMetadataError::TableOpen)
+        ));
+    }
+
+    #[test]
+    fn metadata_visits_both_kinds_and_never_owns_stored_type_names() {
+        let db = Database::builder()
+            .create_with_backend(crate::backends::InMemoryBackend::new())
+            .unwrap();
+        let mut txn = db.begin_write().unwrap();
+        let multi: MultimapTableDefinition<u64, u64> = MultimapTableDefinition::new("multi");
+        drop(txn.open_table(ROWS).unwrap());
+        drop(txn.open_multimap_table(multi).unwrap());
+        crate::types::OWNED_TYPE_DECODES.with(|count| count.set(0));
+        let mut kinds = Vec::new();
+        assert_eq!(
+            txn.visit_table_metadata(&mut |raw| {
+                kinds.push(raw.validate().unwrap().kind());
+                ControlFlow::Continue(())
+            })
+            .unwrap(),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(kinds, [TableKind::Multimap, TableKind::Normal]);
+        assert!(matches!(
+            txn.with_existing_table(TableDefinition::<u64, u64>::new("multi"), |_| ()),
+            Err(TableMetadataError::KindMismatch {
+                actual: TableKind::Multimap
+            })
+        ));
+        assert!(matches!(
+            txn.with_existing_table(TableDefinition::<&[u8], u64>::new("rows"), |_| ()),
+            Err(TableMetadataError::KeyTypeMismatch)
+        ));
+        assert!(matches!(
+            txn.with_existing_table(TableDefinition::<u64, &[u8]>::new("rows"), |_| ()),
+            Err(TableMetadataError::ValueTypeMismatch)
+        ));
+        crate::types::OWNED_TYPE_DECODES.with(|count| assert_eq!(count.get(), 0));
+    }
+
+    #[test]
+    fn many_untouched_tables_leave_no_pending_roots_or_dirty_flag() {
+        let db = Database::builder()
+            .create_with_backend(crate::backends::InMemoryBackend::new())
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        for index in 0..64 {
+            let name = format!("rows-{index:02}");
+            txn.open_table(TableDefinition::<u64, u64>::new(&name))
+                .unwrap()
+                .insert(index, index)
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        let mut txn = db.begin_write().unwrap();
+        crate::types::OWNED_TYPE_DECODES.with(|count| count.set(0));
+        let mut visited = 0;
+        assert_eq!(
+            txn.visit_table_metadata(&mut |raw| {
+                assert_eq!(raw.validate().unwrap().len(), 1);
+                visited += 1;
+                ControlFlow::Continue(())
+            })
+            .unwrap(),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(visited, 64);
+        for index in 0..64 {
+            let name = format!("rows-{index:02}");
+            assert_eq!(
+                txn.with_existing_table(TableDefinition::<u64, u64>::new(&name), |table| table
+                    .len()
+                    .unwrap())
+                    .unwrap(),
+                Some(1)
+            );
+        }
+        assert_eq!(pending(&txn), 0);
+        assert!(!txn.dirty.load(Ordering::Acquire));
+        crate::types::OWNED_TYPE_DECODES.with(|count| assert_eq!(count.get(), 0));
+        txn.commit().unwrap();
+    }
+
+    #[test]
+    fn savepoint_restore_replaces_the_inspected_staged_view() {
+        let db = Database::builder()
+            .create_with_backend(crate::backends::InMemoryBackend::new())
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(ROWS).unwrap().insert(1, 10).unwrap();
+        txn.commit().unwrap();
+        let mut txn = db.begin_write().unwrap();
+        assert_eq!(
+            txn.with_existing_table(ROWS, |table| table.len().unwrap())
+                .unwrap(),
+            Some(1)
+        );
+        let savepoint = txn.ephemeral_savepoint().unwrap();
+        txn.open_table(ROWS).unwrap().insert(2, 20).unwrap();
+        assert_eq!(
+            txn.with_existing_table(ROWS, |table| table.len().unwrap())
+                .unwrap(),
+            Some(2)
+        );
+        txn.restore_savepoint(&savepoint).unwrap();
+        assert_eq!(
+            txn.with_existing_table(ROWS, |table| table.len().unwrap())
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(pending(&txn), 0);
+        txn.abort().unwrap();
+    }
+    #[derive(Debug)]
+    struct HugeType;
+
+    impl Value for HugeType {
+        type SelfType<'a> = &'a [u8];
+        type AsBytes<'a> = &'a [u8];
+        fn fixed_width() -> Option<usize> {
+            None
+        }
+        fn from_bytes<'a>(bytes: &'a [u8]) -> &'a [u8]
+        where
+            Self: 'a,
+        {
+            bytes
+        }
+        fn as_bytes<'a, 'b: 'a>(value: &'a &'b [u8]) -> &'a [u8] {
+            value
+        }
+        fn type_name() -> TypeName {
+            TypeName::new(&"huge".repeat(262144))
+        }
+    }
+
+    impl Key for HugeType {
+        fn compare(left: &[u8], right: &[u8]) -> core::cmp::Ordering {
+            left.cmp(right)
+        }
+    }
+
+    #[test]
+    fn huge_names_and_types_remain_borrowed_and_early_stop_skips_later_entries() {
+        let db = Database::builder()
+            .create_with_backend(crate::backends::InMemoryBackend::new())
+            .unwrap();
+        let mut txn = db.begin_write().unwrap();
+        drop(
+            txn.open_table(TableDefinition::<u64, u64>::new("a"))
+                .unwrap(),
+        );
+        let huge_name = "z".repeat(1_500_000);
+        drop(
+            txn.open_table(TableDefinition::<u64, u64>::new(&huge_name))
+                .unwrap(),
+        );
+        drop(
+            txn.open_table(TableDefinition::<HugeType, HugeType>::new("huge-types"))
+                .unwrap(),
+        );
+        crate::types::OWNED_TYPE_DECODES.with(|count| count.set(0));
+        let mut visits = 0;
+        assert_eq!(
+            txn.visit_table_metadata(&mut |raw| {
+                visits += 1;
+                assert_eq!(raw.name_bytes(), b"a");
+                ControlFlow::Break(())
+            })
+            .unwrap(),
+            ControlFlow::Break(())
+        );
+        assert_eq!(visits, 1);
+        let mut refused = 0;
+        assert_eq!(
+            txn.visit_table_metadata(&mut |raw| {
+                if raw.name_bytes().len() > 100 || raw.definition_bytes().len() > 1000 {
+                    refused += 1;
+                    return ControlFlow::Continue(());
+                }
+                raw.validate().unwrap();
+                ControlFlow::Continue(())
+            })
+            .unwrap(),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(refused, 2);
+        assert!(matches!(
+            txn.with_existing_table(TableDefinition::<u64, u64>::new("huge-types"), |_| ()),
+            Err(TableMetadataError::KeyTypeMismatch)
+        ));
+        crate::types::OWNED_TYPE_DECODES.with(|count| assert_eq!(count.get(), 0));
+        txn.abort().unwrap();
     }
 }

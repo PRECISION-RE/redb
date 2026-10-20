@@ -1,3 +1,6 @@
+#[cfg(test)]
+std::thread_local! { pub(crate) static OWNED_TYPE_DECODES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }
+
 use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
@@ -103,6 +106,8 @@ impl TypeName {
     }
 
     pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        #[cfg(test)]
+        OWNED_TYPE_DECODES.with(|count| count.set(count.get() + 1));
         let classification = TypeClassification::from_byte(bytes[0]);
         let name = core::str::from_utf8(&bytes[1..]).unwrap().to_string();
 
@@ -135,6 +140,18 @@ impl TypeName {
             self.classification = TypeClassification::Internal3;
         }
         self
+    }
+
+    pub(crate) fn matches_serialized(&self, stored: &[u8]) -> bool {
+        let Some((&classification, name)) = stored.split_first() else {
+            return false;
+        };
+        let classification_matches = classification == self.classification.to_byte()
+            || self
+                .legacy_classification
+                .as_ref()
+                .is_some_and(|legacy| classification == legacy.to_byte());
+        classification_matches && name == self.name.as_bytes()
     }
 
     // Whether `stored` (read from an existing database) is the spelling an older redb version

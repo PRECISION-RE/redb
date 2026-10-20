@@ -24,12 +24,6 @@ pub(crate) enum TableType {
     Multimap,
 }
 
-impl TableType {
-    fn is_legacy(value: u8) -> bool {
-        value == 1 || value == 2
-    }
-}
-
 #[allow(clippy::from_over_into)]
 impl Into<u8> for TableType {
     fn into(self) -> u8 {
@@ -415,107 +409,15 @@ impl Value for InternalTableDefinition {
     where
         Self: 'a,
     {
-        debug_assert!(data.len() > 22);
-        let mut offset = 0;
-        let legacy = TableType::is_legacy(data[offset]);
-        assert!(!legacy);
-        let table_type = TableType::from(data[offset]);
-        offset += 1;
-
-        let table_length = u64::from_le_bytes(
-            data[offset..(offset + size_of::<u64>())]
-                .try_into()
-                .unwrap(),
-        );
-        offset += size_of::<u64>();
-
-        let non_null = data[offset] != 0;
-        offset += 1;
-        let table_root = if non_null {
-            Some(BtreeHeader::from_le_bytes(
-                data[offset..(offset + BtreeHeader::serialized_size())]
-                    .try_into()
-                    .unwrap(),
-            ))
-        } else {
-            None
-        };
-        offset += BtreeHeader::serialized_size();
-
-        let non_null = data[offset] != 0;
-        offset += 1;
-        let fixed_key_size = if non_null {
-            let fixed = u32::from_le_bytes(
-                data[offset..(offset + size_of::<u32>())]
-                    .try_into()
-                    .unwrap(),
-            ) as usize;
-            Some(fixed)
-        } else {
-            None
-        };
-        offset += size_of::<u32>();
-
-        let non_null = data[offset] != 0;
-        offset += 1;
-        let fixed_value_size = if non_null {
-            let fixed = u32::from_le_bytes(
-                data[offset..(offset + size_of::<u32>())]
-                    .try_into()
-                    .unwrap(),
-            ) as usize;
-            Some(fixed)
-        } else {
-            None
-        };
-        offset += size_of::<u32>();
-        let key_alignment = u32::from_le_bytes(
-            data[offset..(offset + size_of::<u32>())]
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        offset += size_of::<u32>();
-        let value_alignment = u32::from_le_bytes(
-            data[offset..(offset + size_of::<u32>())]
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        offset += size_of::<u32>();
-
-        let key_type_len = u32::from_le_bytes(
-            data[offset..(offset + size_of::<u32>())]
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        offset += size_of::<u32>();
-        let key_type = TypeName::from_bytes(&data[offset..(offset + key_type_len)]);
-        offset += key_type_len;
-        let value_type = TypeName::from_bytes(&data[offset..]);
-
-        match table_type {
-            TableType::Normal => InternalTableDefinition::Normal {
-                table_root,
-                table_length,
-                fixed_key_size,
-                fixed_value_size,
-                key_alignment,
-                value_alignment,
-                key_type,
-                value_type,
-            },
-            TableType::Multimap => InternalTableDefinition::Multimap {
-                table_root,
-                table_length,
-                fixed_key_size,
-                fixed_value_size,
-                key_alignment,
-                value_alignment,
-                key_type,
-                value_type,
-            },
+        crate::RawTableMetadata {
+            name: b"",
+            definition: data,
+            staged: None,
         }
+        .validate()
+        .expect("invalid table metadata")
+        .to_definition()
     }
-
     // Be careful if you change this serialization format! The InternalTableDefinition for
     // a given table needs to have a consistent serialized length, regardless of the table
     // contents, so that create_table_and_flush_table_root() can update the allocator state

@@ -1,6 +1,9 @@
 # redb - Changelog
 
 ## 5.0.2 - 2026-XX-XX
+* Add callback-scoped raw table metadata inspection and noncreating table reads for snapshots and
+  write transactions. Writer inspection observes closed-handle changes without dirtying or staging
+  untouched tables; names and stored type identities remain borrowed until explicitly copied.
 * Improve performance of opening a database that was not shut down cleanly, and of
   `check_integrity()`.
 * Improve performance of repair and `check_integrity()` for databases with persistent savepoints.

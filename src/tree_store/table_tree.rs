@@ -6,6 +6,7 @@ use crate::tree_store::btree_base::BtreeHeader;
 use crate::tree_store::multimap_btree::{
     finalize_tree_and_subtree_checksums, verify_tree_and_subtree_checksums,
 };
+use crate::tree_store::page_store::Page;
 use crate::tree_store::{
     Btree, BtreeCursorRange, BtreeMut, InternalTableDefinition, PageAllocator, PageHint,
     PageNumber, PageNumberHashMap, PageNumberHashSet, PageResolver, PageTracker, RawBtree,
@@ -70,6 +71,8 @@ impl Iterator for TableNameIter {
     }
 }
 
+type PendingTableUpdates = BTreeMap<String, (Option<BtreeHeader>, u64, bool)>;
+
 pub(crate) struct TableTree {
     tree: Btree<&'static str, InternalTableDefinition>,
     mem: PageResolver,
@@ -86,6 +89,56 @@ impl TableTree {
             tree: Btree::new(master_root, page_hint, guard, mem.clone())?,
             mem,
         })
+    }
+
+    pub(crate) fn visit_metadata(
+        &self,
+        pending: Option<&PendingTableUpdates>,
+        visitor: &mut dyn for<'a> FnMut(crate::RawTableMetadata<'a>) -> core::ops::ControlFlow<()>,
+    ) -> Result<core::ops::ControlFlow<()>, crate::TableMetadataError> {
+        for entry in self.tree.range::<RangeFull, &str>(&(..))? {
+            let (page, key, value) = entry?.into_raw();
+            let name = &page.memory()[key];
+            let staged = core::str::from_utf8(name)
+                .ok()
+                .and_then(|name| pending.and_then(|updates| updates.get(name)))
+                .map(|(root, length, _)| (*root, *length));
+            if visitor(crate::RawTableMetadata {
+                name,
+                definition: &page.memory()[value],
+                staged,
+            })
+            .is_break()
+            {
+                return Ok(core::ops::ControlFlow::Break(()));
+            }
+        }
+        Ok(core::ops::ControlFlow::Continue(()))
+    }
+
+    pub(crate) fn with_existing_table<K: Key + 'static, V: Value + 'static, R>(
+        &self,
+        name: &str,
+        staged: Option<(Option<BtreeHeader>, u64)>,
+        visitor: impl for<'a> FnOnce(crate::ScopedTable<'a, K, V>) -> R,
+    ) -> Result<Option<R>, crate::TableMetadataError> {
+        let Some(guard) = self.tree.get(&name)? else {
+            return Ok(None);
+        };
+        let metadata = crate::RawTableMetadata {
+            name: name.as_bytes(),
+            definition: guard.raw_bytes(),
+            staged,
+        }
+        .validate()?;
+        metadata.check_normal::<K, V>()?;
+        let table = crate::ScopedTable::new(
+            metadata.root,
+            self.tree.hint(),
+            self.tree.transaction_guard().clone(),
+            self.mem.clone(),
+        )?;
+        Ok(Some(visitor(table)))
     }
 
     pub(crate) fn transaction_guard(&self) -> &Arc<TransactionGuard> {
@@ -244,12 +297,48 @@ pub(crate) struct TableTreeMut {
     // on close -- so entries cannot reference pages that an open handle frees.
     // Ordered so that commits flush table roots in a deterministic order, keeping the pages a
     // commit allocates -- and therefore the resulting file bytes -- reproducible.
-    pending_table_updates: BTreeMap<String, (Option<BtreeHeader>, u64, bool)>,
+    pending_table_updates: PendingTableUpdates,
     freed_pages: Arc<Mutex<Vec<PageNumber>>>,
     allocated_pages: Arc<PageTracker>,
 }
 
 impl TableTreeMut {
+    #[cfg(test)]
+    pub(crate) fn pending_update_count(&self) -> usize {
+        self.pending_table_updates.len()
+    }
+
+    pub(crate) fn visit_metadata(
+        &self,
+        visitor: &mut dyn for<'a> FnMut(crate::RawTableMetadata<'a>) -> core::ops::ControlFlow<()>,
+    ) -> Result<core::ops::ControlFlow<()>, crate::TableMetadataError> {
+        let tree = TableTree::new(
+            self.tree.get_root(),
+            PageHint::None,
+            self.guard.clone(),
+            self.page_allocator.resolver(),
+        )?;
+        tree.visit_metadata(Some(&self.pending_table_updates), visitor)
+    }
+
+    pub(crate) fn with_existing_table<K: Key + 'static, V: Value + 'static, R>(
+        &self,
+        name: &str,
+        visitor: impl for<'a> FnOnce(crate::ScopedTable<'a, K, V>) -> R,
+    ) -> Result<Option<R>, crate::TableMetadataError> {
+        let tree = TableTree::new(
+            self.tree.get_root(),
+            PageHint::None,
+            self.guard.clone(),
+            self.page_allocator.resolver(),
+        )?;
+        let staged = self
+            .pending_table_updates
+            .get(name)
+            .map(|(root, length, _)| (*root, *length));
+        tree.with_existing_table(name, staged, visitor)
+    }
+
     pub(crate) fn new(
         master_root: Option<BtreeHeader>,
         guard: Arc<TransactionGuard>,
