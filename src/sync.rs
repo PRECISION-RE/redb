@@ -414,3 +414,20 @@ mod spin {
         }
     }
 }
+
+/// Conditional test-counter update on toolchains predating `AtomicU64::try_update`.
+#[cfg(test)]
+pub(crate) fn update_test_counter(
+    counter: &core::sync::atomic::AtomicU64,
+    mut update: impl FnMut(u64) -> Option<u64>,
+) -> Result<u64, u64> {
+    use core::sync::atomic::Ordering;
+    let mut previous = counter.load(Ordering::SeqCst);
+    loop {
+        let next = update(previous).ok_or(previous)?;
+        match counter.compare_exchange_weak(previous, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(previous) => return Ok(previous),
+            Err(actual) => previous = actual,
+        }
+    }
+}

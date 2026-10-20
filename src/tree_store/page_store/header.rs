@@ -693,17 +693,13 @@ mod test {
         }
 
         fn fail_if_armed(&self) -> Result<(), std::io::Error> {
-            let previous = self.operations_until_failure.fetch_update(
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-                |x| {
-                    if x == Self::DISABLED {
-                        None
-                    } else {
-                        Some(x.saturating_sub(1))
-                    }
-                },
-            );
+            let previous = crate::sync::update_test_counter(&self.operations_until_failure, |x| {
+                if x == Self::DISABLED {
+                    None
+                } else {
+                    Some(x.saturating_sub(1))
+                }
+            });
 
             match previous {
                 Ok(1) => {

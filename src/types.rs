@@ -474,7 +474,7 @@ impl<T: Key> Key for Option<T> {
             // Both are `Some`, encoded exactly as `T`, so they separate as `T` does. The result
             // is an encoding of `T`, which the niche never is.
             let separator = T::separator(left, right);
-            debug_assert!(separator.as_ref() != niche);
+            debug_assert_ne!(separator.as_ref(), niche);
             return separator;
         }
         // `None` sorts below every `Some` and encodes as the tag alone, so nothing is shorter
@@ -1316,7 +1316,7 @@ mod tests {
             assert_eq!(<String as Value>::NICHE, Some([0xff].as_slice()));
             assert_eq!(<Option<&str> as Value>::as_bytes(&None), [0xff]);
             assert_eq!(<Option<&str> as Value>::as_bytes(&Some("a")), [b'a']);
-            assert!(<Option<&str> as Value>::as_bytes(&Some("")).is_empty());
+            assert_eq!(<Option<&str> as Value>::as_bytes(&Some("")), [] as [u8; 0]);
             assert_eq!(<Option<String> as Value>::as_bytes(&None), [0xff]);
             assert_eq!(
                 <Option<String> as Value>::as_bytes(&Some("a".to_string())),

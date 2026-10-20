@@ -51,21 +51,21 @@ impl FuzzerBackend {
     }
 
     fn decrement_countdown(&self) -> Result<(), std::io::Error> {
-        if self
-            .countdown
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
-                if x > 0 {
-                    Some(x - 1)
-                } else {
-                    None
-                }
-            })
-            .is_err()
-        {
-            return Err(std::io::Error::from(ErrorKind::Other));
+        let mut previous = self.countdown.load(Ordering::SeqCst);
+        loop {
+            let next = previous
+                .checked_sub(1)
+                .ok_or_else(|| std::io::Error::from(ErrorKind::Other))?;
+            match self.countdown.compare_exchange_weak(
+                previous,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => previous = actual,
+            }
         }
-
-        Ok(())
     }
 }
 
@@ -614,7 +614,11 @@ fn handle_table_op(
                 keys.last().copied().or(predecessor)
             };
             let mut before: VecDeque<(u64, usize)> = match boundary {
-                Some(bound) => merged.range(..=bound).rev().map(|(k, v)| (*k, *v)).collect(),
+                Some(bound) => merged
+                    .range(..=bound)
+                    .rev()
+                    .map(|(k, v)| (*k, *v))
+                    .collect(),
                 None => VecDeque::new(),
             };
             let mut after: VecDeque<(u64, usize)> = match boundary {

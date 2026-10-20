@@ -276,7 +276,7 @@ pub struct SystemTableDefinition<'a, K: Key + 'static, V: Value + 'static> {
 
 impl<'a, K: Key + 'static, V: Value + 'static> SystemTableDefinition<'a, K, V> {
     pub const fn new(name: &'a str) -> Self {
-        assert!(!name.is_empty());
+        assert!(!name.is_empty(), "system table name must not be empty");
         Self {
             name,
             _key_type: PhantomData,
