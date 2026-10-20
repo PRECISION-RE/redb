@@ -3613,8 +3613,11 @@ mod inspection_tests {
             Some(0)
         );
         let metadata_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            txn.visit_table_metadata(&mut |_| panic!("metadata inspection unwind"))
-                .unwrap();
+            assert_eq!(
+                txn.visit_table_metadata(&mut |_| panic!("metadata inspection unwind"))
+                    .unwrap(),
+                ControlFlow::Continue(())
+            );
         }));
         assert!(metadata_unwind.is_err());
         assert!(!txn.is_poisoned());
