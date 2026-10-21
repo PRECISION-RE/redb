@@ -3838,3 +3838,135 @@ mod inspection_tests {
         txn.abort().unwrap();
     }
 }
+
+#[cfg(test)]
+mod raw_traversal_bounds {
+    use crate::types::OWNED_TYPE_DECODES;
+    use crate::{Database, ReadableDatabase, TableDefinition, TableMetadataError, TypeName, Value};
+    use core::ops::ControlFlow;
+
+    /// A value whose type name is long, so the stored type identity is a long string.
+    #[derive(Debug)]
+    struct LongTypeName;
+
+    impl Value for LongTypeName {
+        type SelfType<'a>
+            = u64
+        where
+            Self: 'a;
+        type AsBytes<'a>
+            = [u8; 8]
+        where
+            Self: 'a;
+
+        fn fixed_width() -> Option<usize> {
+            Some(8)
+        }
+
+        fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
+        where
+            Self: 'a,
+        {
+            <[u8; 8]>::try_from(data).map_or(0, u64::from_le_bytes)
+        }
+
+        fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
+        where
+            Self: 'b,
+        {
+            value.to_le_bytes()
+        }
+
+        fn type_name() -> TypeName {
+            TypeName::new(&"redb-regression-type-".repeat(200))
+        }
+    }
+
+    const GIANT_NAME_BYTES: usize = 4096;
+
+    fn database() -> Database {
+        Database::builder()
+            .create_with_backend(crate::backends::InMemoryBackend::new())
+            .unwrap()
+    }
+
+    #[test]
+    fn a_visit_takes_no_entry_after_a_break() {
+        let db = database();
+        let txn = db.begin_write().unwrap();
+        for name in ["alpha", "beta", "gamma"] {
+            drop(
+                txn.open_table(TableDefinition::<u64, u64>::new(name))
+                    .unwrap(),
+            );
+        }
+        txn.commit().unwrap();
+        let read = db.begin_read().unwrap();
+        let mut visited = 0;
+        let outcome = read
+            .visit_table_metadata(&mut |_| {
+                visited += 1;
+                ControlFlow::Break(())
+            })
+            .unwrap();
+        assert_eq!(outcome, ControlFlow::Break(()));
+        assert_eq!(visited, 1, "no entry is read after the break");
+    }
+
+    #[test]
+    fn a_giant_table_name_is_borrowed_and_no_type_is_decoded() {
+        let name = "n".repeat(GIANT_NAME_BYTES);
+        let db = database();
+        let txn = db.begin_write().unwrap();
+        drop(
+            txn.open_table(TableDefinition::<u64, u64>::new(&name))
+                .unwrap(),
+        );
+        txn.commit().unwrap();
+        let read = db.begin_read().unwrap();
+        OWNED_TYPE_DECODES.with(|count| count.set(0));
+        let mut seen = 0;
+        let outcome = read
+            .visit_table_metadata(&mut |raw| {
+                assert_eq!(raw.name_bytes().len(), GIANT_NAME_BYTES);
+                assert_eq!(raw.validate().unwrap().name(), name);
+                seen += 1;
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(outcome, ControlFlow::Continue(()));
+        assert_eq!(seen, 1);
+        OWNED_TYPE_DECODES.with(|count| assert_eq!(count.get(), 0));
+    }
+
+    #[test]
+    fn a_giant_type_name_is_borrowed_and_compared_without_decoding() {
+        let db = database();
+        let txn = db.begin_write().unwrap();
+        drop(
+            txn.open_table(TableDefinition::<u64, LongTypeName>::new("typed"))
+                .unwrap(),
+        );
+        txn.commit().unwrap();
+        let read = db.begin_read().unwrap();
+        OWNED_TYPE_DECODES.with(|count| count.set(0));
+        let mut seen_value_type = 0;
+        let outcome = read
+            .visit_table_metadata(&mut |raw| {
+                seen_value_type = raw.validate().unwrap().value_type_bytes().len();
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(outcome, ControlFlow::Continue(()));
+        assert!(
+            seen_value_type > 4096,
+            "the stored type identity is borrowed whole"
+        );
+        let mismatch = read.with_existing_table(TableDefinition::<u64, u64>::new("typed"), |_| ());
+        assert!(matches!(
+            mismatch,
+            Err(TableMetadataError::ValueTypeMismatch)
+        ));
+        OWNED_TYPE_DECODES.with(|count| assert_eq!(count.get(), 0));
+    }
+}
