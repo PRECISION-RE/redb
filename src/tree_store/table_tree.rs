@@ -13,7 +13,9 @@ use crate::tree_store::{
     TableType, multimap_btree_stats,
 };
 use crate::types::{Key, Value};
-use crate::{DatabaseStats, Result};
+use crate::{
+    DatabaseStats, RawTableMetadata, Result, StorageError, TableMetadata, TableMetadataError,
+};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::string::ToString;
@@ -46,6 +48,26 @@ impl PageListMut {
     }
 }
 
+/// Decodes a master record only after its raw bytes validate, so a malformed record is a typed refusal and never
+/// reaches the owned definition.
+fn decode_master_definition(
+    name: &[u8],
+    definition: &[u8],
+) -> core::result::Result<InternalTableDefinition, TableMetadataError> {
+    RawTableMetadata {
+        name,
+        definition,
+        staged: None,
+    }
+    .validate()
+    .map(TableMetadata::to_definition)
+}
+
+/// The storage refusal of a master record that does not validate.
+fn corrupted_master_record(error: TableMetadataError) -> StorageError {
+    StorageError::Corrupted(error.to_string())
+}
+
 pub struct TableNameIter {
     inner: BtreeCursorRange<&'static str, InternalTableDefinition>,
     table_type: TableType,
@@ -58,8 +80,13 @@ impl Iterator for TableNameIter {
         for entry in self.inner.by_ref() {
             match entry {
                 Ok(entry) => {
-                    if entry.value().get_type() == self.table_type {
-                        return Some(Ok(entry.key().to_string()));
+                    match decode_master_definition(entry.key_bytes(), entry.value_bytes()) {
+                        Ok(definition) => {
+                            if definition.get_type() == self.table_type {
+                                return Some(Ok(entry.key().to_string()));
+                            }
+                        }
+                        Err(error) => return Some(Err(corrupted_master_record(error))),
                     }
                 }
                 Err(err) => {
@@ -152,7 +179,8 @@ impl TableTree {
 
         for entry in self.tree.range::<RangeFull, &str>(&(..))? {
             let entry = entry?;
-            let definition = entry.value();
+            let definition = decode_master_definition(entry.key_bytes(), entry.value_bytes())
+                .map_err(corrupted_master_record)?;
             match definition {
                 InternalTableDefinition::Normal {
                     table_root,
@@ -225,7 +253,8 @@ impl TableTree {
         table_type: TableType,
     ) -> Result<Option<InternalTableDefinition>, TableError> {
         if let Some(guard) = self.tree.get(&name)? {
-            let definition = guard.value();
+            let definition = decode_master_definition(name.as_bytes(), guard.raw_bytes())
+                .map_err(|error| TableError::Storage(corrupted_master_record(error)))?;
             definition.check_match_untyped(table_type, name)?;
             Ok(Some(definition))
         } else {
@@ -445,7 +474,11 @@ impl TableTreeMut {
             core::mem::take(&mut self.pending_table_updates)
         {
             // Bypass .get_table() since the table types are dynamic
-            let mut definition = self.tree.get(&name.as_str())?.unwrap().value();
+            let mut definition = {
+                let stored = self.tree.get(&name.as_str())?.unwrap();
+                decode_master_definition(name.as_bytes(), stored.raw_bytes())
+                    .map_err(corrupted_master_record)?
+            };
             // No-op if the root has not changed and checksums are already finalized
             if !dirty {
                 match definition {
@@ -654,7 +687,8 @@ impl TableTreeMut {
         // Move the definition as stored, not the pending update: staged roots must stay out
         // of the master tree, since reopening the table can free their pages (see stats())
         let stored_definition = if let Some(guard) = self.tree.get(&name)? {
-            let definition = guard.value();
+            let definition = decode_master_definition(name.as_bytes(), guard.raw_bytes())
+                .map_err(|error| TableError::Storage(corrupted_master_record(error)))?;
             definition.check_match_untyped(table_type, name)?;
             Some(definition)
         } else {
@@ -761,7 +795,8 @@ impl TableTreeMut {
     ) -> Result {
         for entry in self.tree.range::<RangeFull, &str>(&(..))? {
             let entry = entry?;
-            let mut definition = entry.value();
+            let mut definition = decode_master_definition(entry.key_bytes(), entry.value_bytes())
+                .map_err(corrupted_master_record)?;
             if let Some((updated_root, updated_length, _)) =
                 self.pending_table_updates.get(entry.key())
             {
@@ -794,7 +829,8 @@ impl TableTreeMut {
     ) -> Result {
         for entry in self.tree.range::<RangeFull, &str>(&(..))? {
             let entry = entry?;
-            let mut definition = entry.value();
+            let mut definition = decode_master_definition(entry.key_bytes(), entry.value_bytes())
+                .map_err(corrupted_master_record)?;
             if let Some((updated_root, updated_length, _)) =
                 self.pending_table_updates.get(entry.key())
             {
@@ -834,7 +870,8 @@ impl TableTreeMut {
         let resolver = self.page_allocator.resolver();
         for entry in self.tree.range::<RangeFull, &str>(&(..))? {
             let entry = entry?;
-            let mut definition = entry.value();
+            let mut definition = decode_master_definition(entry.key_bytes(), entry.value_bytes())
+                .map_err(corrupted_master_record)?;
             if let Some((updated_root, length, _)) = self.pending_table_updates.get(entry.key()) {
                 definition.set_header(*updated_root, *length);
             }
@@ -923,5 +960,16 @@ mod test {
         };
         let y = InternalTableDefinition::from_bytes(InternalTableDefinition::as_bytes(&x).as_ref());
         assert_eq!(x, y);
+    }
+}
+
+#[cfg(test)]
+mod master_record_tests {
+    use super::decode_master_definition;
+
+    #[test]
+    fn a_truncated_or_non_utf8_master_record_is_refused_without_decoding_it() {
+        assert!(decode_master_definition(b"rows", &[0_u8; 3]).is_err());
+        assert!(decode_master_definition(&[0xff], &[]).is_err());
     }
 }
