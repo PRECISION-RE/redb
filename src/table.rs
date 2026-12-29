@@ -735,18 +735,8 @@ impl<K: Key + 'static, V: Value + 'static> ReadableTable<K, V> for ScopedTable<'
         self.tree.get(key.borrow())
     }
 
-    #[cfg(feature = "experimental-api-5")]
     fn range(&self, range: impl KeyRange<K>) -> Result<Range<'_, K, V>> {
         let (lower, upper) = range.key_bounds();
-        self.range_in_bounds(lower, upper)
-    }
-
-    #[cfg(not(feature = "experimental-api-5"))]
-    fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> Result<Range<'_, K, V>>
-    where
-        KR: Borrow<K::SelfType<'a>> + 'a,
-    {
-        let (lower, upper) = encode_bounds::<K, KR, _>(&range);
         self.range_in_bounds(lower, upper)
     }
 

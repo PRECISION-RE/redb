@@ -651,22 +651,24 @@ mod tests {
     }
 
     impl crate::StorageBackend for ReadFailureBackend {
-        fn len(&self) -> Result<u64, crate::io::Error> {
+        fn len(&self) -> Result<u64, crate::BackendError> {
             self.inner.len()
         }
-        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), crate::io::Error> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), crate::BackendError> {
             if self.fail.load(core::sync::atomic::Ordering::SeqCst) {
-                return Err(crate::io::Error::other("injected metadata read failure"));
+                return Err(crate::BackendError::Other(
+                    "injected metadata read failure".into(),
+                ));
             }
             self.inner.read(offset, out)
         }
-        fn set_len(&self, len: u64) -> Result<(), crate::io::Error> {
+        fn set_len(&self, len: u64) -> Result<(), crate::BackendError> {
             self.inner.set_len(len)
         }
-        fn sync_data(&self) -> Result<(), crate::io::Error> {
+        fn sync_data(&self) -> Result<(), crate::BackendError> {
             self.inner.sync_data()
         }
-        fn write(&self, offset: u64, bytes: &[u8]) -> Result<(), crate::io::Error> {
+        fn write(&self, offset: u64, bytes: &[u8]) -> Result<(), crate::BackendError> {
             self.inner.write(offset, bytes)
         }
     }

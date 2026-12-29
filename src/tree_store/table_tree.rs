@@ -843,7 +843,8 @@ impl TableTreeMut {
                 break;
             }
             let entry = entry?;
-            let mut definition = entry.value();
+            let mut definition = decode_master_definition(entry.key_bytes(), entry.value_bytes())
+                .map_err(corrupted_master_record)?;
             if let Some((updated_root, updated_length, _)) =
                 self.pending_table_updates.get(entry.key())
             {

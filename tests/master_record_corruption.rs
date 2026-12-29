@@ -28,33 +28,33 @@ impl PatchBackend {
 }
 
 impl StorageBackend for PatchBackend {
-    fn len(&self) -> Result<u64, std::io::Error> {
+    fn len(&self) -> Result<u64, redb::BackendError> {
         Ok(self.inner.read().unwrap().len() as u64)
     }
-    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), std::io::Error> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
         let offset = usize::try_from(offset).unwrap();
         let guard = self.inner.read().unwrap();
         if offset + out.len() > guard.len() {
-            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
         }
         out.copy_from_slice(&guard[offset..offset + out.len()]);
         Ok(())
     }
-    fn set_len(&self, len: u64) -> Result<(), std::io::Error> {
+    fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
         self.inner
             .write()
             .unwrap()
             .resize(len.try_into().unwrap(), 0);
         Ok(())
     }
-    fn sync_data(&self) -> Result<(), std::io::Error> {
+    fn sync_data(&self) -> Result<(), redb::BackendError> {
         Ok(())
     }
-    fn write(&self, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
         let offset = usize::try_from(offset).unwrap();
         let mut guard = self.inner.write().unwrap();
         if offset + data.len() > guard.len() {
-            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
         }
         guard[offset..offset + data.len()].copy_from_slice(data);
         Ok(())
